@@ -47,6 +47,13 @@ pub enum ContractError {
     #[error("round {round_id} is not open for ticket sales (status: {status})")]
     RoundNotOpen { round_id: u64, status: String },
 
+    #[error("ticket sales for round {round_id} closed at {closes_at} (now {now})")]
+    SalesClosed {
+        round_id: u64,
+        closes_at: u64,
+        now: u64,
+    },
+
     #[error("round {round_id} has not closed yet (closes at {closes_at}, now {now})")]
     RoundNotClosed {
         round_id: u64,

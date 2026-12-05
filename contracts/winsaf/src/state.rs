@@ -63,6 +63,13 @@ pub const DRAND_QUICKNET_GENESIS: u64 = 1_692_803_367;
 /// drand quicknet beacon period (seconds) — default when not overridden.
 pub const DRAND_QUICKNET_PERIOD: u64 = 3;
 
+/// Gap (seconds) between a round's `closes_at` and the drand beacon it binds.
+/// Ticket sales stop at `closes_at` by block time, but block time trails wall
+/// time (BFT time is the median of the previous height's precommits, and a stall
+/// freezes it). Binding a beacon published well after the close keeps it
+/// unknown for every block that can still accept a ticket.
+pub const DRAND_BEACON_DELAY_SECONDS: u64 = 180;
+
 // ===========================================================================
 // Randomness configuration types (ported from randomness-beacon)
 // ===========================================================================
@@ -382,6 +389,10 @@ pub struct Ticket {
     /// lacked the field) still deserializes, defaulting to `false` (paid).
     #[serde(default)]
     pub free: bool,
+    /// Set when a migration voided this ticket's prize (minted after sales had
+    /// closed). `prize` is then zero and `matches` is kept for the record.
+    #[serde(default)]
+    pub voided: bool,
 }
 
 // ===========================================================================

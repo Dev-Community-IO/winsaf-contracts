@@ -77,6 +77,7 @@ pub struct InstantiateMsg {
 // ===========================================================================
 
 #[cw_serde]
+#[allow(clippy::large_enum_variant)]
 pub enum ExecuteMsg {
     /// Buy `count` tickets for the current open round. Must send exactly
     /// `count * ticket_price` in `denom`. `numbers` (when provided) sets the
@@ -340,6 +341,24 @@ pub struct MigrateMsg {
     /// `pool - top_up_total`. Rounds opened after this upgrade track it on-chain.
     #[serde(default)]
     pub current_round_rollover_in: Option<Uint128>,
+    /// Void winning tickets minted after their round's sales had closed (bought
+    /// once the bound drand beacon was public, then closed and drawn in the same
+    /// transaction). Each ticket must be unclaimed with a non-zero prize: its
+    /// prize is zeroed, it is flagged `voided`, and the amount leaves the settled
+    /// round's pool. Requires the current round to be open.
+    #[serde(default)]
+    pub void_tickets: Vec<TicketRef>,
+    /// Where voided prizes go: `false` (default) adds them to the current round's
+    /// pool as carried-over jackpot, `true` credits the treasury.
+    #[serde(default)]
+    pub void_to_treasury: bool,
+}
+
+/// A ticket address: its round and zero-padded ticket id.
+#[cw_serde]
+pub struct TicketRef {
+    pub round_id: u64,
+    pub ticket_id: String,
 }
 
 // ===========================================================================

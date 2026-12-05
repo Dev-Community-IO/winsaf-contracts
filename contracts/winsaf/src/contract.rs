@@ -70,10 +70,10 @@ use crate::msg::{
 use crate::state::{
     default_max_dry_rounds, Config, PrizeTiers, RandomnessMode, RandomnessRequest,
     RandomnessStatus, Round, Ticket, VerifyMode, CANCEL_GRACE_SECONDS, CONFIG, CURRENT_ROUND,
-    DEFAULT_REVEAL_TIMEOUT_SECONDS, DRAND_QUICKNET_GENESIS, DRAND_QUICKNET_PERIOD, DRY_STREAK,
-    MIN_PLAYERS_FOR_DRY_STREAK, MIN_REVEAL_DELAY_BLOCKS, PENDING_TOPUPS, PLAYERS, RANDOMNESS,
-    REFERRAL_CODES, REFERRAL_EARNINGS, REFERRAL_TOTALS, REFERRER, ROUNDS, TICKETS, TICKET_SEQ,
-    TREASURY,
+    DEFAULT_REVEAL_TIMEOUT_SECONDS, DRAND_BEACON_DELAY_SECONDS, DRAND_QUICKNET_GENESIS,
+    DRAND_QUICKNET_PERIOD, DRY_STREAK, MIN_PLAYERS_FOR_DRY_STREAK, MIN_REVEAL_DELAY_BLOCKS,
+    PENDING_TOPUPS, PLAYERS, RANDOMNESS, REFERRAL_CODES, REFERRAL_EARNINGS, REFERRAL_TOTALS,
+    REFERRER, ROUNDS, TICKETS, TICKET_SEQ, TREASURY,
 };
 use crate::verify::{sha256, verify_drand, verify_mock, verify_reveal, G2_LEN};
 
@@ -489,6 +489,19 @@ fn mint_tickets(
     numbers: Option<&[u8]>,
     free: bool,
 ) -> Result<MintOutcome, ContractError> {
+    // Sales end at `closes_at` even while the round is still `Open` waiting for
+    // someone to close it. Without this, a ticket could be minted once the bound
+    // drand beacon was public (closes_at + delay) and then closed and drawn in the
+    // same transaction, with the winning numbers already known.
+    let now = env.block.time.seconds();
+    if now >= round.closes_at {
+        return Err(ContractError::SalesClosed {
+            round_id,
+            closes_at: round.closes_at,
+            now,
+        });
+    }
+
     let next = round
         .ticket_count
         .checked_add(u64::from(count))
@@ -540,6 +553,7 @@ fn mint_tickets(
             prize: Uint128::zero(),
             claimed: false,
             free,
+            voided: false,
         };
         TICKETS.save(storage, (round_id, id.as_str()), &ticket)?;
         seq += 1;
@@ -826,15 +840,15 @@ fn execute_close_round(
     round.status = RoundStatus::Drawing;
     ROUNDS.save(deps.storage, round_id, &round)?;
 
-    // Bind the beacon this round will consume. In drand mode it is the FIRST
-    // drand round published strictly AFTER `closes_at` — so the beacon does not
-    // yet exist when tickets are bought or the round closes, and the submitter
-    // cannot grind it. In mock/commit-reveal modes there is no external beacon,
-    // so we keep `round_id` as an inert placeholder.
+    // Bind the beacon this round will consume. In drand mode it is the first
+    // drand round published strictly after `closes_at + DRAND_BEACON_DELAY_SECONDS`,
+    // so it does not exist yet in any block that can still sell a ticket, and the
+    // submitter cannot grind it. In mock/commit-reveal modes there is no external
+    // beacon, so we keep `round_id` as an inert placeholder.
     let config = CONFIG.load(deps.storage)?;
     let beacon_round = match config.randomness_mode {
         RandomnessMode::Drand => drand_round_after(
-            round.closes_at,
+            round.closes_at.saturating_add(DRAND_BEACON_DELAY_SECONDS),
             config.drand_genesis_time,
             config.drand_period,
         ),
@@ -1023,7 +1037,7 @@ fn execute_reveal_randomness(
     // commitment may reveal it (HIGH #7). Falls back to the submitter check
     // above for legacy requests with no recorded committer.
     if let Some(committer) = &request.committer {
-        if committer != &info.sender {
+        if *committer != info.sender {
             return Err(ContractError::NotCommitter { round_id });
         }
     }
@@ -1411,12 +1425,13 @@ fn open_next_round(
 ///
 /// Authorization / timing:
 ///   - drand + BLS mode: anyone (the admin included) may cancel only once
-///     `closes_at + CANCEL_GRACE_SECONDS` has elapsed. The beacon is public a few
-///     seconds after close and anyone can relay it, so an early cancel could only
-///     serve to discard an outcome someone dislikes.
+///     `closes_at + CANCEL_GRACE_SECONDS` has elapsed. The beacon is public
+///     `DRAND_BEACON_DELAY_SECONDS` after close and anyone can relay it, so an
+///     early cancel could only serve to discard an outcome someone dislikes.
 ///   - other modes: the admin may cancel a stuck round at any time; anyone may
 ///     once EITHER the commit-reveal `reveal_deadline` has passed OR
 ///     `closes_at + CANCEL_GRACE_SECONDS` has elapsed.
+///
 /// A round whose randomness is already `Fulfilled` must be drawn, not cancelled.
 ///
 /// Effect:
@@ -1952,22 +1967,29 @@ fn execute_set_config(
     // (2) Freeze fairness/economics-affecting config while a round is in flight
     //     (Open or Drawing) so tickets sold under the old economics/randomness
     //     are never re-priced or re-randomized mid-round. These changes apply
-    //     from the NEXT round only. Admin/rollover/min_claim/submitter/timeout
-    //     edits stay allowed mid-round.
+    //     from the NEXT round only. Admin/min_claim/submitter/timeout edits
+    //     stay allowed mid-round.
     let round_id = CURRENT_ROUND.load(deps.storage)?;
     let status = ROUNDS.load(deps.storage, round_id)?.status;
     let in_flight = matches!(status, RoundStatus::Open | RoundStatus::Drawing);
+    // drand genesis/period decide which beacon a close binds (a past, public one
+    // if moved), and the rollover flag decides whether an unwon jackpot stays
+    // with players or sweeps to the treasury, so both are frozen mid-round too.
     if in_flight
         && (args.randomness_mode.is_some()
             || args.verify_mode.is_some()
             || args.ticket_price.is_some()
             || args.split.is_some()
             || args.drand_pubkey.is_some()
-            || args.drand_chain_hash.is_some())
+            || args.drand_chain_hash.is_some()
+            || args.drand_genesis_time.is_some()
+            || args.drand_period.is_some()
+            || args.rollover_on_no_winner.is_some())
     {
         return Err(ContractError::InvalidConfig {
-            reason: "randomness/verify/price/split changes are only allowed between rounds"
-                .to_string(),
+            reason:
+                "randomness/verify/price/split/rollover changes are only allowed between rounds"
+                    .to_string(),
         });
     }
 
@@ -2412,7 +2434,9 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
     if let Some(rollover_in) = msg.current_round_rollover_in {
         let current_id = CURRENT_ROUND.load(deps.storage)?;
         let mut current_round = ROUNDS.load(deps.storage, current_id)?;
-        let carried_max = current_round.pool.saturating_sub(current_round.top_up_total);
+        let carried_max = current_round
+            .pool
+            .saturating_sub(current_round.top_up_total);
         if rollover_in > carried_max {
             return Err(ContractError::MigrationBlocked {
                 reason: format!(
@@ -2430,8 +2454,90 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
         DRY_STREAK.save(deps.storage, &0u64)?;
     }
 
+    // Void prizes won by tickets minted after sales had closed. The amount leaves
+    // the settled round's pool (which only backs its outstanding claims) and goes
+    // back to players as carried-over jackpot, or to the treasury.
+    let mut void_events: Vec<Event> = Vec::new();
+    let mut voided_total = Uint128::zero();
+    if !msg.void_tickets.is_empty() {
+        let current_id = CURRENT_ROUND.load(deps.storage)?;
+        if !msg.void_to_treasury
+            && !ROUNDS
+                .load(deps.storage, current_id)?
+                .status
+                .accepts_tickets()
+        {
+            return Err(ContractError::MigrationBlocked {
+                reason: format!("round {current_id} must be open to receive voided prizes"),
+            });
+        }
+        for r in &msg.void_tickets {
+            let key = (r.round_id, r.ticket_id.as_str());
+            let mut ticket = TICKETS.may_load(deps.storage, key)?.ok_or_else(|| {
+                ContractError::TicketNotFound {
+                    round_id: r.round_id,
+                    ticket_id: r.ticket_id.clone(),
+                }
+            })?;
+            if ticket.claimed {
+                return Err(ContractError::AlreadyClaimed {
+                    round_id: r.round_id,
+                    ticket_id: r.ticket_id.clone(),
+                });
+            }
+            if ticket.prize.is_zero() {
+                return Err(ContractError::NoPrize {
+                    round_id: r.round_id,
+                    ticket_id: r.ticket_id.clone(),
+                });
+            }
+            let prize = ticket.prize;
+            let mut settled = ROUNDS.load(deps.storage, r.round_id).map_err(|_| {
+                ContractError::RoundNotFound {
+                    round_id: r.round_id,
+                }
+            })?;
+            settled.pool = settled
+                .pool
+                .checked_sub(prize)
+                .map_err(ContractError::Overflow)?;
+            ROUNDS.save(deps.storage, r.round_id, &settled)?;
+
+            ticket.prize = Uint128::zero();
+            ticket.voided = true;
+            TICKETS.save(deps.storage, key, &ticket)?;
+
+            voided_total = voided_total
+                .checked_add(prize)
+                .map_err(ContractError::Overflow)?;
+            void_events.push(
+                Event::new("winsaf/void_ticket")
+                    .add_attribute("round_id", r.round_id.to_string())
+                    .add_attribute("ticket_id", r.ticket_id.clone())
+                    .add_attribute("owner", ticket.owner.to_string())
+                    .add_attribute("prize", prize),
+            );
+        }
+        if msg.void_to_treasury {
+            TREASURY.update(deps.storage, |t| -> Result<_, ContractError> {
+                Ok(t.checked_add(voided_total)?)
+            })?;
+        } else {
+            let mut current_round = ROUNDS.load(deps.storage, current_id)?;
+            current_round.pool = current_round
+                .pool
+                .checked_add(voided_total)
+                .map_err(ContractError::Overflow)?;
+            current_round.rollover_in = current_round
+                .rollover_in
+                .checked_add(voided_total)
+                .map_err(ContractError::Overflow)?;
+            ROUNDS.save(deps.storage, current_id, &current_round)?;
+        }
+    }
+
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
-    Ok(Response::new().add_event(
+    Ok(Response::new().add_events(void_events).add_event(
         Event::new("winsaf/migrate")
             .add_attribute("from_version", current.version)
             .add_attribute("to_version", CONTRACT_VERSION)
@@ -2449,7 +2555,17 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
             .add_attribute("randomness_mode", config.randomness_mode.as_str())
             .add_attribute("verify_mode", verify_mode_str(&config.verify_mode))
             .add_attribute("drand_chain_hash", config.drand_chain_hash.clone())
-            .add_attribute("rollover_backfill", rollover_backfill),
+            .add_attribute("rollover_backfill", rollover_backfill)
+            .add_attribute("voided_count", msg.void_tickets.len().to_string())
+            .add_attribute("voided_total", voided_total)
+            .add_attribute(
+                "voided_to",
+                if msg.void_to_treasury {
+                    "treasury"
+                } else {
+                    "current_round"
+                },
+            ),
     ))
 }
 
@@ -2912,6 +3028,7 @@ fn compute_prize_tiers(pool: Uint128, counts: &TierCounts) -> PrizeTiers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msg::TicketRef;
     use cosmwasm_std::testing::{
         message_info, mock_dependencies, mock_env, MockApi, MockQuerier, MockStorage,
     };
@@ -5086,22 +5203,55 @@ mod tests {
         let err = execute(deps.as_mut(), mock_env(), message_info(&admin, &[]), msg).unwrap_err();
         assert!(matches!(err, ContractError::InvalidConfig { .. }));
 
-        // Valid mid-round update: draw_interval / rollover are always allowed
-        // (draw_interval only affects the next round; closes_at is frozen at open).
+        // Valid mid-round update: draw_interval is always allowed (it only
+        // affects the next round; closes_at is frozen at open).
         let mut msg = set_config_none();
-        if let ExecuteMsg::SetConfig {
-            draw_interval,
-            rollover_on_no_winner,
-            ..
-        } = &mut msg
-        {
+        if let ExecuteMsg::SetConfig { draw_interval, .. } = &mut msg {
             *draw_interval = Some(7200);
-            *rollover_on_no_winner = Some(false);
         }
         execute(deps.as_mut(), mock_env(), message_info(&admin, &[]), msg).unwrap();
+        assert_eq!(cfg(&deps).draw_interval, 7200);
+    }
+
+    #[test]
+    fn set_config_freezes_beacon_timing_and_rollover_mid_round() {
+        let (mut deps, _api, _env, admin, _sub) = setup();
+        let edits: [fn(&mut ExecuteMsg); 3] = [
+            // Moving genesis/period would let the next close bind a past beacon.
+            |m| {
+                if let ExecuteMsg::SetConfig {
+                    drand_genesis_time, ..
+                } = m
+                {
+                    *drand_genesis_time = Some(1);
+                }
+            },
+            |m| {
+                if let ExecuteMsg::SetConfig { drand_period, .. } = m {
+                    *drand_period = Some(30);
+                }
+            },
+            // Turning rollover off right before a draw would sweep the jackpot.
+            |m| {
+                if let ExecuteMsg::SetConfig {
+                    rollover_on_no_winner,
+                    ..
+                } = m
+                {
+                    *rollover_on_no_winner = Some(false);
+                }
+            },
+        ];
+        for edit in edits {
+            let mut msg = set_config_none();
+            edit(&mut msg);
+            let err =
+                execute(deps.as_mut(), mock_env(), message_info(&admin, &[]), msg).unwrap_err();
+            assert!(matches!(err, ContractError::InvalidConfig { .. }));
+        }
         let c = cfg(&deps);
-        assert_eq!(c.draw_interval, 7200);
-        assert!(!c.rollover_on_no_winner);
+        assert!(c.rollover_on_no_winner);
+        assert_eq!(c.drand_genesis_time, DRAND_QUICKNET_GENESIS);
     }
 
     #[test]
@@ -6897,7 +7047,10 @@ mod tests {
         let saf = "addr_safro1ufs3tlq4umljk0qfe8k5ya0x6hpavn897u2cnf9k0en9jr7qarqq3sdf24";
         let usdc = "addr_safro1x3960tw9cml6xsqtvzt4gmw3scauaxdd83rhs9dmlpjfjf9z9s7q7nqm50";
         // Code 11 behaviour (what both lotteries actually drew that day).
-        assert_eq!(derive_winning_numbers(beacon.as_slice(), 6, 45), vec![5, 12, 28, 29, 40, 45]);
+        assert_eq!(
+            derive_winning_numbers(beacon.as_slice(), 6, 45),
+            vec![5, 12, 28, 29, 40, 45]
+        );
         assert_eq!(
             winning_numbers_for(beacon.as_slice(), saf, 6, 45),
             vec![8, 22, 24, 28, 37, 39]
@@ -6916,8 +7069,15 @@ mod tests {
             (1_000_000u64, BEACON_1M_SIG, BEACON_1M_RND),
             (32_000_000u64, BEACON_32M_SIG, BEACON_32M_RND),
         ] {
-            verify_drand(&api, &VerifyMode::Bls, pk.as_slice(), round_no, &hex(rnd), hex(sig).as_slice())
-                .unwrap_or_else(|e| panic!("round {round_no} must verify: {e}"));
+            verify_drand(
+                &api,
+                &VerifyMode::Bls,
+                pk.as_slice(),
+                round_no,
+                &hex(rnd),
+                hex(sig).as_slice(),
+            )
+            .unwrap_or_else(|e| panic!("round {round_no} must verify: {e}"));
         }
         // A real signature presented for another round must fail the pairing.
         let err = verify_drand(
@@ -6938,8 +7098,10 @@ mod tests {
         let mut deps = mock_dependencies();
         let api = deps.api;
         let mut env = mock_env();
-        // close = 1_788_803_361 => first beacon after close = 32,000,000.
-        env.block.time = Timestamp::from_seconds(1_788_803_361 - DRAW_INTERVAL);
+        // close + DRAND_BEACON_DELAY_SECONDS = 1_788_803_361, so the bound beacon
+        // is 32,000,000 (published at 1_788_803_364).
+        env.block.time =
+            Timestamp::from_seconds(1_788_803_361 - DRAND_BEACON_DELAY_SECONDS - DRAW_INTERVAL);
         let admin = mk(&api, "admin");
         let keeper = mk(&api, "keeper-submitter");
         instantiate(
@@ -6981,10 +7143,17 @@ mod tests {
 
         let mut env2 = env.clone();
         advance(&mut env2, DRAW_INTERVAL);
-        execute(deps.as_mut(), env2.clone(), message_info(&buyer, &[]), ExecuteMsg::CloseRound {})
-            .unwrap();
+        execute(
+            deps.as_mut(),
+            env2.clone(),
+            message_info(&buyer, &[]),
+            ExecuteMsg::CloseRound {},
+        )
+        .unwrap();
         let req = RANDOMNESS.load(&deps.storage, 1).unwrap();
         assert_eq!(req.beacon_round, 32_000_000);
+        let published = DRAND_QUICKNET_GENESIS + (req.beacon_round - 1) * DRAND_QUICKNET_PERIOD;
+        assert!(published > round(&deps, 1).closes_at + DRAND_BEACON_DELAY_SECONDS);
 
         // A beacon for another round is rejected by the pairing check.
         let stranger = mk(&api, "anyone");
@@ -7013,14 +7182,238 @@ mod tests {
             },
         )
         .unwrap();
-        execute(deps.as_mut(), env2.clone(), message_info(&stranger, &[]), ExecuteMsg::Draw { round_id: 1 })
-            .unwrap();
+        execute(
+            deps.as_mut(),
+            env2.clone(),
+            message_info(&stranger, &[]),
+            ExecuteMsg::Draw { round_id: 1 },
+        )
+        .unwrap();
         let settled = round(&deps, 1);
         assert_eq!(settled.status, RoundStatus::Settled);
         assert_eq!(
             settled.winning_numbers.unwrap(),
             winning_for(hex(BEACON_32M_RND).as_slice())
         );
+    }
+
+    /// Mainnet SAF rounds 121-138 and USDC round 49: one transaction bought
+    /// tickets built from the already-public bound beacon, then ran CloseRound,
+    /// SubmitRandomness and Draw. The buy must now fail, which reverts the tx.
+    #[test]
+    fn tickets_cannot_be_bought_once_the_beacon_is_public() {
+        let (mut deps, api, env, _admin, _keeper) = setup_drand();
+        let player = mk(&api, "player");
+        buy(&mut deps, &env, &player, 2, None, None).unwrap();
+
+        let attacker = mk(&api, "attacker");
+        let known = winning_for(hex(BEACON_32M_RND).as_slice());
+        let mut late = env.clone();
+        late.block.time = Timestamp::from_seconds(1_788_803_364); // beacon 32M is out
+        late.block.height += 30;
+        assert_eq!(current(&deps).status, RoundStatus::Open);
+        let err = buy(&mut deps, &late, &attacker, 1, Some(known), None).unwrap_err();
+        assert!(matches!(
+            err,
+            ContractError::SalesClosed { round_id: 1, .. }
+        ));
+
+        execute(
+            deps.as_mut(),
+            late.clone(),
+            message_info(&attacker, &[]),
+            ExecuteMsg::CloseRound {},
+        )
+        .unwrap();
+        execute(
+            deps.as_mut(),
+            late.clone(),
+            message_info(&attacker, &[]),
+            ExecuteMsg::SubmitRandomness {
+                round_id: 1,
+                randomness: hex(BEACON_32M_RND),
+                signature: Some(hex(BEACON_32M_SIG)),
+            },
+        )
+        .unwrap();
+        execute(
+            deps.as_mut(),
+            late,
+            message_info(&attacker, &[]),
+            ExecuteMsg::Draw { round_id: 1 },
+        )
+        .unwrap();
+        let settled = round(&deps, 1);
+        assert_eq!(settled.status, RoundStatus::Settled);
+        assert_eq!(settled.ticket_count, 2);
+    }
+
+    #[test]
+    fn sales_stop_at_closes_at_on_every_mint_path() {
+        let (mut deps, api, env, admin, submitter) = setup();
+        let buyer = mk(&api, "buyer");
+        let closes_at = current(&deps).closes_at;
+
+        // The last second before the close still sells (and funds the treasury
+        // enough for a treasury-paid grant below).
+        let mut last = env.clone();
+        last.block.time = Timestamp::from_seconds(closes_at - 1);
+        buy(&mut deps, &last, &buyer, 10, None, None).unwrap();
+
+        let mut late = env.clone();
+        late.block.time = Timestamp::from_seconds(closes_at);
+        let err = buy(&mut deps, &late, &buyer, 1, None, None).unwrap_err();
+        assert!(matches!(
+            err,
+            ContractError::SalesClosed { round_id: 1, .. }
+        ));
+
+        let err = execute(
+            deps.as_mut(),
+            late.clone(),
+            message_info(&submitter, &coins(TICKET_PRICE, DENOM)),
+            ExecuteMsg::GrantBonusTicket {
+                owner: buyer.to_string(),
+                count: 1,
+                numbers: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::SalesClosed { .. }));
+
+        let err = execute(
+            deps.as_mut(),
+            late,
+            message_info(&admin, &[]),
+            ExecuteMsg::GrantBonusTicketFromTreasury {
+                owner: buyer.to_string(),
+                count: 1,
+                numbers: None,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::SalesClosed { .. }));
+        assert_eq!(current(&deps).ticket_count, 10);
+    }
+
+    /// Buys a 6-match ticket for `cheat` (id 000000000001) next to a quick pick,
+    /// draws round 1 and returns the cheat's prize.
+    fn settle_with_jackpot_ticket(deps: &mut OD, env: &Env, submitter: &Addr) -> (Addr, Uint128) {
+        let randomness = HexBinary::from(vec![9u8; 32]);
+        let honest = mk(&deps.api, "honest");
+        let cheat = mk(&deps.api, "cheat");
+        buy(deps, env, &honest, 1, None, None).unwrap();
+        buy(
+            deps,
+            env,
+            &cheat,
+            1,
+            Some(winning_for(randomness.as_slice())),
+            None,
+        )
+        .unwrap();
+        run_draw(deps, env, submitter, randomness);
+        let ticket = TICKETS.load(&deps.storage, (1, "000000000001")).unwrap();
+        assert_eq!(ticket.matches, 6);
+        assert!(!ticket.prize.is_zero());
+        (cheat, ticket.prize)
+    }
+
+    fn void_msg(ids: &[&str], to_treasury: bool) -> MigrateMsg {
+        MigrateMsg {
+            void_tickets: ids
+                .iter()
+                .map(|id| TicketRef {
+                    round_id: 1,
+                    ticket_id: id.to_string(),
+                })
+                .collect(),
+            void_to_treasury: to_treasury,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn migrate_voids_a_late_ticket_back_into_the_jackpot() {
+        let (mut deps, _api, env, _admin, submitter) = setup();
+        let (cheat, prize) = settle_with_jackpot_ticket(&mut deps, &env, &submitter);
+        let settled_pool = round(&deps, 1).pool;
+        let next = current(&deps);
+        let treasury = TREASURY.load(&deps.storage).unwrap();
+
+        migrate(
+            deps.as_mut(),
+            env.clone(),
+            void_msg(&["000000000001"], false),
+        )
+        .unwrap();
+
+        let ticket = TICKETS.load(&deps.storage, (1, "000000000001")).unwrap();
+        assert!(ticket.voided);
+        assert!(ticket.prize.is_zero());
+        assert_eq!(ticket.matches, 6);
+        assert_eq!(round(&deps, 1).pool, settled_pool - prize);
+        let after = current(&deps);
+        assert_eq!(after.id, next.id);
+        assert_eq!(after.pool, next.pool + prize);
+        assert_eq!(after.rollover_in, next.rollover_in + prize);
+        assert_eq!(TREASURY.load(&deps.storage).unwrap(), treasury);
+
+        let err = execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&cheat, &[]),
+            ExecuteMsg::ClaimReward {
+                round_id: 1,
+                ticket_id: "000000000001".to_string(),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::NoPrize { .. }));
+
+        // A second void of the same ticket finds nothing to move.
+        let err = migrate(deps.as_mut(), env, void_msg(&["000000000001"], false)).unwrap_err();
+        assert!(matches!(err, ContractError::NoPrize { .. }));
+    }
+
+    #[test]
+    fn migrate_void_to_treasury_and_claimed_tickets_are_refused() {
+        let (mut deps, _api, env, _admin, submitter) = setup();
+        let (_, prize) = settle_with_jackpot_ticket(&mut deps, &env, &submitter);
+        let treasury = TREASURY.load(&deps.storage).unwrap();
+        let next_pool = current(&deps).pool;
+
+        migrate(
+            deps.as_mut(),
+            env.clone(),
+            void_msg(&["000000000001"], true),
+        )
+        .unwrap();
+        assert_eq!(TREASURY.load(&deps.storage).unwrap(), treasury + prize);
+        assert_eq!(current(&deps).pool, next_pool);
+
+        // An already-paid prize cannot be voided, and the whole migration fails.
+        let (mut deps, _api, env, _admin, submitter) = setup();
+        let (cheat, _) = settle_with_jackpot_ticket(&mut deps, &env, &submitter);
+        execute(
+            deps.as_mut(),
+            env.clone(),
+            message_info(&cheat, &[]),
+            ExecuteMsg::ClaimReward {
+                round_id: 1,
+                ticket_id: "000000000001".to_string(),
+            },
+        )
+        .unwrap();
+        let err = migrate(
+            deps.as_mut(),
+            env.clone(),
+            void_msg(&["000000000001"], false),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ContractError::AlreadyClaimed { .. }));
+        let err = migrate(deps.as_mut(), env, void_msg(&["000000000099"], false)).unwrap_err();
+        assert!(matches!(err, ContractError::TicketNotFound { .. }));
     }
 
     #[test]
@@ -7030,8 +7423,13 @@ mod tests {
         buy(&mut deps, &env, &buyer, 1, None, None).unwrap();
         let mut env2 = env.clone();
         advance(&mut env2, DRAW_INTERVAL);
-        execute(deps.as_mut(), env2.clone(), message_info(&buyer, &[]), ExecuteMsg::CloseRound {})
-            .unwrap();
+        execute(
+            deps.as_mut(),
+            env2.clone(),
+            message_info(&buyer, &[]),
+            ExecuteMsg::CloseRound {},
+        )
+        .unwrap();
 
         // The beacon is public seconds after close: no early cancel, admin included.
         let err = execute(
@@ -7063,19 +7461,39 @@ mod tests {
         buy(&mut deps, &env, &buyer, 1, None, None).unwrap();
         let mut env2 = env.clone();
         advance(&mut env2, DRAW_INTERVAL + 1);
-        execute(deps.as_mut(), env2.clone(), message_info(&buyer, &[]), ExecuteMsg::CloseRound {})
-            .unwrap();
+        execute(
+            deps.as_mut(),
+            env2.clone(),
+            message_info(&buyer, &[]),
+            ExecuteMsg::CloseRound {},
+        )
+        .unwrap();
         let commit = |seed: u8| ExecuteMsg::CommitRandomness {
             round_id: 1,
             commitment: HexBinary::from(sha256(&[seed; 32])),
         };
-        execute(deps.as_mut(), env2.clone(), message_info(&submitter, &[]), commit(1)).unwrap();
+        execute(
+            deps.as_mut(),
+            env2.clone(),
+            message_info(&submitter, &[]),
+            commit(1),
+        )
+        .unwrap();
         let deadline = RANDOMNESS.load(&deps.storage, 1).unwrap().reveal_deadline;
 
         let mut env3 = env2.clone();
         advance(&mut env3, 600);
-        let err = execute(deps.as_mut(), env3, message_info(&submitter, &[]), commit(2)).unwrap_err();
-        assert!(matches!(err, ContractError::AlreadyCommitted { round_id: 1 }));
+        let err = execute(
+            deps.as_mut(),
+            env3,
+            message_info(&submitter, &[]),
+            commit(2),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ContractError::AlreadyCommitted { round_id: 1 }
+        ));
         // The original commitment and its deadline are untouched.
         let req = RANDOMNESS.load(&deps.storage, 1).unwrap();
         assert_eq!(req.commitment, Some(HexBinary::from(sha256(&[1u8; 32]))));
@@ -7101,8 +7519,14 @@ mod tests {
         r1.pool = Uint128::zero();
         ROUNDS.save(deps.as_mut().storage, 1, &r1).unwrap();
         let cfg_now = CONFIG.load(&deps.storage).unwrap();
-        let next = open_next_round(deps.as_mut().storage, 1, &cfg_now, env.block.time.seconds(), r1_pool)
-            .unwrap();
+        let next = open_next_round(
+            deps.as_mut().storage,
+            1,
+            &cfg_now,
+            env.block.time.seconds(),
+            r1_pool,
+        )
+        .unwrap();
         assert_eq!(next, 2);
         let r2_open = round(&deps, 2);
         assert_eq!(r2_open.rollover_in, r1_pool);
@@ -7116,8 +7540,13 @@ mod tests {
 
         let mut env2 = env.clone();
         advance(&mut env2, DRAW_INTERVAL + 1);
-        execute(deps.as_mut(), env2.clone(), message_info(&p2, &[]), ExecuteMsg::CloseRound {})
-            .unwrap();
+        execute(
+            deps.as_mut(),
+            env2.clone(),
+            message_info(&p2, &[]),
+            ExecuteMsg::CloseRound {},
+        )
+        .unwrap();
         execute(
             deps.as_mut(),
             env2.clone(),
@@ -7129,7 +7558,9 @@ mod tests {
         let per_ticket = contributions / Uint128::from(3u128);
         let refunded = per_ticket * Uint128::from(3u128);
         for seq in 0..3u64 {
-            let t = TICKETS.load(&deps.storage, (2, ticket_id(seq).as_str())).unwrap();
+            let t = TICKETS
+                .load(&deps.storage, (2, ticket_id(seq).as_str()))
+                .unwrap();
             assert_eq!(t.prize, per_ticket);
         }
         assert_eq!(round(&deps, 2).pool, refunded);
@@ -7192,8 +7623,13 @@ mod tests {
         buy(&mut deps, &env, &buyer, 1, None, None).unwrap();
         let mut env2 = env.clone();
         advance(&mut env2, DRAW_INTERVAL + 1);
-        execute(deps.as_mut(), env2, message_info(&buyer, &[]), ExecuteMsg::CloseRound {})
-            .unwrap();
+        execute(
+            deps.as_mut(),
+            env2,
+            message_info(&buyer, &[]),
+            ExecuteMsg::CloseRound {},
+        )
+        .unwrap();
 
         set_contract_version(deps.as_mut().storage, CONTRACT_NAME, "0.0.1").unwrap();
         let err = migrate(
@@ -7209,6 +7645,9 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ContractError::MigrationBlocked { .. }));
-        assert!(matches!(cfg(&deps).randomness_mode, RandomnessMode::CommitReveal));
+        assert!(matches!(
+            cfg(&deps).randomness_mode,
+            RandomnessMode::CommitReveal
+        ));
     }
 }

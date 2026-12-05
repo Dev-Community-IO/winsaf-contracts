@@ -69,6 +69,11 @@
               "$ref": "#/definitions/Uint128"
             }
           ]
+        },
+        "voided": {
+          "description": "Set when a migration voided this ticket's prize (minted after sales had closed). `prize` is then zero and `matches` is kept for the record.",
+          "default": false,
+          "type": "boolean"
         }
       },
       "additionalProperties": false

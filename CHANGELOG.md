@@ -6,6 +6,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- Code 25 (mainnet, 2026-12-05): ticket sales stop at `closes_at`, and a round
+  binds the first drand beacon published after `closes_at + 180 s`
+  (`DRAND_BEACON_DELAY_SECONDS`). drand genesis, period and the rollover flag
+  can no longer change while a round is open. This closes a buy-after-beacon
+  exploit used on SAF rounds 121-138 and USDC round 49.
+- `migrate` can void listed winning tickets that were minted after sales
+  closed (`void_tickets`, `void_to_treasury`). The SAF migration voided 56
+  tickets (8,062.43 SAF) into the round 139 pool.
+
 ### Added
 
 - Open-source repository bootstrap (CI, issue templates, docs)
